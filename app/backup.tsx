@@ -1,6 +1,6 @@
 import { useSQLiteContext } from 'expo-sqlite';
 import { useState } from 'react';
-import { Alert, StyleSheet, View } from 'react-native';
+import { Alert, Platform, StyleSheet, View } from 'react-native';
 import { BackLink } from '@/src/components/back-link';
 import { AppButton, InlineMessage } from '@/src/components/form-controls';
 import { PageHeader, Screen, Surface } from '@/src/components/screen';
@@ -31,6 +31,15 @@ export default function ExportDataScreen() {
       const backup = await pickBackup();
       setBusy(false);
       if (!backup) return;
+      if (Platform.OS === 'web') {
+        if (!window.confirm(t('Current Moneta data and photos will be replaced with this backup.'))) return;
+        await run(async () => {
+          await restoreBackup(db, backup);
+          await syncBillReminders(db, language).catch(() => {});
+          await syncEmergencyFundReminder(db, language).catch(() => {});
+        }, 'Backup restored. Reopen Home to refresh the data.');
+        return;
+      }
       Alert.alert(t('Restore backup?'), t('Current Moneta data and photos will be replaced with this backup.'), [
         { text: t('Cancel'), style: 'cancel' },
         { text: t('Restore'), style: 'destructive', onPress: () => void run(async () => {
@@ -50,7 +59,7 @@ export default function ExportDataScreen() {
     <PageHeader eyebrow="Security & data" title="Export data" subtitle="Save or restore a copy of your Moneta data." />
     <Surface><View style={styles.stack}>
       <InlineMessage message="JSON includes your photos and can be restored. Excel is a readable workbook without photo files." />
-      <InlineMessage message="Exported files contain financial data. Save them somewhere private." />
+      <InlineMessage message="Exported files contain financial data. Save them somewhere private. Browser exports download to this device." />
       <AppButton title="Export JSON" onPress={() => void run(() => exportBackup(db), 'JSON export ready to save.')} disabled={busy} />
       <AppButton title="Export Excel (.xlsx)" onPress={() => void run(() => exportExcel(db), 'Excel export ready to save.')} disabled={busy} secondary />
       <AppButton title="Restore from JSON" onPress={() => void restore()} disabled={busy} secondary />

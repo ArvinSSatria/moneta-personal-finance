@@ -11,7 +11,6 @@ async function sheet(db: SQLiteDatabase, name: string, headers: string[], keys: 
   return { name, headers, rows: rows.map((row) => keys.map((key) => row[key] ?? null)) };
 }
 export async function exportExcel(db: SQLiteDatabase): Promise<void> {
-  if (Platform.OS === 'web') throw new Error('Excel export is available on iPhone and Android.');
   const sheets = await Promise.all([
     sheet(db, 'Transaksi', ['ID', 'Tanggal', 'Jenis', 'Nominal IDR', 'Kategori', 'Dompet', 'Deskripsi', 'Foto'],
       ['id', 'date', 'type', 'amount', 'category', 'wallet', 'description', 'photo'],
@@ -65,9 +64,31 @@ export async function exportExcel(db: SQLiteDatabase): Promise<void> {
     sheet(db, 'Kategori', ['ID', 'Nama', 'Jenis'], ['id', 'name', 'type'],
       'SELECT id, name, type FROM categories ORDER BY type, name'),
   ]);
-  const file = new File(Paths.cache, `Moneta-${new Date().toISOString().slice(0, 10)}.xlsx`);
+  const filename = `Moneta-${new Date().toISOString().slice(0, 10)}.xlsx`;
+  const data = createXlsx(sheets);
+  if (Platform.OS === 'web') {
+    const buffer = new ArrayBuffer(data.byteLength);
+    new Uint8Array(buffer).set(data);
+    const browserFile = new globalThis.File([buffer], filename, { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' });
+    const nav = navigator as Navigator & { canShare?: (shareData: ShareData) => boolean };
+    if (typeof nav.share === 'function' && typeof nav.canShare === 'function' && nav.canShare({ files: [browserFile] })) {
+      await nav.share({ files: [browserFile], title: filename });
+    } else {
+      const url = URL.createObjectURL(browserFile);
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = filename;
+      link.style.display = 'none';
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 30_000);
+    }
+    return;
+  }
+  const file = new File(Paths.cache, filename);
   file.create({ overwrite: true });
-  await file.write(createXlsx(sheets));
+  await file.write(data);
   try { await Sharing.shareAsync(file.uri, { mimeType: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', dialogTitle: 'Ekspor data Moneta' }); }
   finally { if (file.exists) file.delete(); }
 }

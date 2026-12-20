@@ -16,7 +16,41 @@ type Backup = { format: 'moneta-backup'; version: 1; schemaVersion: number; crea
   tables: Record<string, Row[]>; photos: Record<string, { extension: string; data: string }>; chat?: ChatHistory };
 const photoDirectory = new Directory(Paths.document, 'moneta-photos');
 
-function assertNative() { if (Platform.OS === 'web') throw new Error('Backup is available on iPhone and Android.'); }
+async function downloadWebFile(filename: string, content: BlobPart, mimeType: string): Promise<void> {
+  const file = new globalThis.File([content], filename, { type: mimeType });
+  const nav = navigator as Navigator & { canShare?: (data: ShareData) => boolean };
+  if (typeof nav.share === 'function' && typeof nav.canShare === 'function' && nav.canShare({ files: [file] })) {
+    try { await nav.share({ files: [file], title: filename }); }
+    catch (error) { if (!(error instanceof Error) || error.name !== 'AbortError') throw error; }
+    return;
+  }
+  const url = URL.createObjectURL(file);
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = filename;
+  link.style.display = 'none';
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 30_000);
+}
+
+async function uriToBase64(uri: string): Promise<string> {
+  const response = await fetch(uri);
+  if (!response.ok) throw new Error('A saved photo could not be added to the backup.');
+  const blob = await response.blob();
+  return await new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onerror = () => reject(new Error('A saved photo could not be added to the backup.'));
+    reader.onload = () => {
+      const result = String(reader.result);
+      const comma = result.indexOf(',');
+      if (comma < 0) reject(new Error('A saved photo could not be added to the backup.'));
+      else resolve(result.slice(comma + 1));
+    };
+    reader.readAsDataURL(blob);
+  });
+}
 function photoUris(tables: Backup['tables'], chat?: ChatHistory): string[] {
   const uris = new Set<string>();
   for (const row of tables.transactions) if (typeof row.photo_uri === 'string' && row.photo_uri) uris.add(row.photo_uri);
@@ -28,19 +62,27 @@ function photoUris(tables: Backup['tables'], chat?: ChatHistory): string[] {
 function extension(uri: string): string { return uri.match(/\.(jpg|jpeg|png|heic|webp)(?:\?|$)/i)?.[1]?.toLowerCase() ?? 'jpg'; }
 
 export async function exportBackup(db: SQLiteDatabase): Promise<void> {
-  assertNative();
   const tables: Backup['tables'] = {};
   for (const table of TABLES) tables[table] = await db.getAllAsync<Row>(`SELECT * FROM ${table}`);
   const chat = await loadChatHistory();
   const photos: Backup['photos'] = {};
   for (const uri of photoUris(tables, chat)) {
+    if (Platform.OS === 'web') {
+      photos[uri] = { extension: extension(uri), data: await uriToBase64(uri) };
+      continue;
+    }
     const file = new File(uri);
     if (!file.exists) throw new Error('A saved photo is missing. Remove it before creating a complete backup.');
     photos[uri] = { extension: extension(uri), data: await file.base64() };
   }
   const backup: Backup = { format: 'moneta-backup', version: 1, schemaVersion: LATEST_SCHEMA_VERSION,
     createdAt: new Date().toISOString(), tables, photos, chat };
-  const file = new File(Paths.cache, `Moneta-${new Date().toISOString().slice(0, 10)}.json`);
+  const filename = `Moneta-${new Date().toISOString().slice(0, 10)}.json`;
+  if (Platform.OS === 'web') {
+    await downloadWebFile(filename, JSON.stringify(backup), 'application/json');
+    return;
+  }
+  const file = new File(Paths.cache, filename);
   file.create({ overwrite: true });
   await file.write(JSON.stringify(backup));
   try { await Sharing.shareAsync(file.uri, { mimeType: 'application/json', dialogTitle: 'Simpan cadangan Moneta' }); }
@@ -98,7 +140,21 @@ export function validateBackup(value: unknown): Backup {
 }
 
 export async function pickBackup(): Promise<Backup | null> {
-  assertNative();
+  if (Platform.OS === 'web') {
+    return await new Promise((resolve, reject) => {
+      const input = document.createElement('input');
+      input.type = 'file';
+      input.accept = '.json,application/json';
+      input.oncancel = () => resolve(null);
+      input.onchange = () => {
+        const selected = input.files?.[0];
+        if (!selected) { resolve(null); return; }
+        if (selected.size > 100 * 1024 * 1024) { reject(new Error('Backup file is too large.')); return; }
+        void selected.text().then((text) => resolve(validateBackup(JSON.parse(text) as unknown))).catch(reject);
+      };
+      input.click();
+    });
+  }
   const result = await DocumentPicker.getDocumentAsync({ type: 'application/json', copyToCacheDirectory: true });
   if (result.canceled) return null;
   const file = new File(result.assets[0].uri);
@@ -107,9 +163,8 @@ export async function pickBackup(): Promise<Backup | null> {
 }
 
 export async function restoreBackup(db: SQLiteDatabase, backup: Backup): Promise<void> {
-  assertNative();
   backup = validateBackup(backup);
-  photoDirectory.create({ idempotent: true, intermediates: true });
+  if (Platform.OS !== 'web') photoDirectory.create({ idempotent: true, intermediates: true });
   const oldPhotoUris = photoUris({ transactions: await db.getAllAsync<Row>('SELECT photo_uri FROM transactions'),
     settings: await db.getAllAsync<Row>("SELECT key, value FROM settings WHERE key = 'profile_photo_uri'") });
   const files: string[] = [];
@@ -117,6 +172,11 @@ export async function restoreBackup(db: SQLiteDatabase, backup: Backup): Promise
   let restoredChat: ChatHistory | null = null;
   try {
     for (const [uri, photo] of Object.entries(backup.photos)) {
+      if (Platform.OS === 'web') {
+        const mime = photo.extension === 'jpg' ? 'jpeg' : photo.extension;
+        remap.set(uri, `data:image/${mime};base64,${photo.data}`);
+        continue;
+      }
       const file = new File(photoDirectory, `restore-${Date.now()}-${Math.random().toString(36).slice(2)}.${photo.extension}`);
       file.create(); await file.write(photo.data, { encoding: 'base64' });
       files.push(file.uri); remap.set(uri, file.uri);
